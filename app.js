@@ -3,7 +3,7 @@
 
 const REPO = 'jotscher30-design/upgrade-daten';
 const API = `https://api.github.com/repos/${REPO}/contents/`;
-const VERSION = '1.0';
+const VERSION = '1.1';
 
 const COLORS = {
   'Claude & KI-Tools': '#d97757',
@@ -23,7 +23,7 @@ function colorOf(t) {
 /* ---------- Speicher ---------- */
 const LS = {
   get(k, d) { try { const v = localStorage.getItem('up_' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { localStorage.setItem('up_' + k, JSON.stringify(v)); },
+  set(k, v) { try { localStorage.setItem('up_' + k, JSON.stringify(v)); } catch { /* Speicher voll/gesperrt */ } },
 };
 let S = {
   token: LS.get('token', ''),
@@ -46,6 +46,8 @@ let loadError = '';
 
 /* ---------- Hilfen ---------- */
 const $ = s => document.querySelector(s);
+const safeUrl = u => /^https:\/\//i.test(String(u || '')) ? String(u) : '';
+const ytId = v => /^[A-Za-z0-9_-]{11}$/.test(String(v || '')) ? String(v) : '';
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 function toast(t) {
   const el = $('#toast'); el.textContent = t; el.classList.add('show');
@@ -145,6 +147,7 @@ setInterval(() => {
   S.pend.seconds[d] = (S.pend.seconds[d] || 0) + 5;
   save('pend');
 }, 5000);
+window.addEventListener('online', () => sync());
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') sync(true);
   else loadRemote();
@@ -152,15 +155,16 @@ document.addEventListener('visibilitychange', () => {
 
 /* ---------- Feed-Navigation ---------- */
 function cards() { return S.feed?.karten || []; }
-function idx() { const d = S.feed?.datum; return d && S.pos[d] != null ? S.pos[d] : -1; }
+const posKey = () => S.feed ? S.feed.datum + '|' + S.feed.erstellt : '';
+function idx() { const d = posKey(); return d && S.pos[d] != null ? S.pos[d] : -1; }
 function setIdx(i) {
   const n = cards().length;
   i = Math.max(-1, Math.min(n, i));
-  const d = S.feed.datum;
+  const d = posKey(), fd = S.feed.datum;
   dir = i >= idx() ? 'fwd' : 'back';
   S.pos[d] = i;
   animate = true;
-  if (i >= 0) S.pend.seen[d] = Math.max(S.pend.seen[d] || 0, Math.min(i + 1, n));
+  if (i >= 0) S.pend.seen[fd] = Math.max(S.pend.seen[fd] || 0, Math.min(i + 1, n));
   // alte Positionen aufräumen
   Object.keys(S.pos).filter(k => k !== d).forEach(k => delete S.pos[k]);
   save('pos', 'pend');
@@ -187,7 +191,10 @@ function setReact(card, kind) {
   S.react[card.id] = st;
   S.pend.reactions[card.id] = { title: card.titel || card.frage, topic: card.thema, r: st.r || 'none', save: !!st.save };
   save('react', 'pend');
-  render();
+  // Nur die Knöpfe aktualisieren: Video läuft weiter, „Mehr lesen“ bleibt offen, Scrollposition bleibt.
+  document.querySelector('[data-react=up]')?.classList.toggle('on', st.r === 'up');
+  document.querySelector('[data-react=down]')?.classList.toggle('on', st.r === 'down');
+  document.querySelector('[data-react=save]')?.classList.toggle('on', !!st.save);
 }
 
 /* ---------- Rendering ---------- */
@@ -241,8 +248,8 @@ function renderFeed() {
 }
 
 function sources(k) {
-  const q = k.quellen || [];
-  return q.length ? `<div class="src">${q.map(s => `<a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.name)} ↗</a>`).join('')}</div>` : '';
+  const q = (k.quellen || []).filter(s => safeUrl(s.url));
+  return q.length ? `<div class="src">${q.map(s => `<a href="${esc(safeUrl(s.url))}" target="_blank" rel="noopener">${esc(s.name)} ↗</a>`).join('')}</div>` : '';
 }
 function paras(t) { return String(t || '').split(/\n+/).filter(Boolean).map(p => `<p>${esc(p)}</p>`).join(''); }
 
@@ -259,7 +266,8 @@ function cardSection(k) {
 }
 function cardVideo(k) {
   const v = k.video || {};
-  const id = esc(v.youtube);
+  const id = ytId(v.youtube);
+  if (!id) return cardNews({ ...k, typ: 'news' });
   const kap = (k.kapitel || []).map(c => `<button class="chap" data-seek="${Number(c.s) || 0}"><b>${esc(c.t)}</b>${esc(c.text)}</button>`).join('');
   return `<h1>${esc(k.titel)}</h1>
     <div class="video" id="video" data-id="${id}" data-start="${Number(v.start) || 0}">
@@ -272,7 +280,7 @@ function cardVideo(k) {
 }
 function playVideo(start) {
   const box = $('#video'); if (!box) return;
-  const id = box.dataset.id;
+  const id = ytId(box.dataset.id); if (!id) return;
   const s = start != null ? start : Number(box.dataset.start) || 0;
   box.innerHTML = `<iframe src="https://www.youtube-nocookie.com/embed/${id}?autoplay=1&playsinline=1&rel=0&modestbranding=1&start=${s}"
     allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen title="Video"></iframe>`;
@@ -367,13 +375,15 @@ function renderSag() {
     <button class="primary" data-act="send">Senden</button>
     ${list ? `<h3>Deine Nachrichten</h3>${list}` : ''}`);
 }
+const gw = x => Math.max(1, Math.min(3, Math.round(Number(x.gewicht) || 1)));
+const str = x => typeof x === 'string' ? x : (x && (x.text || x.name)) || JSON.stringify(x);
 function renderProfil() {
   const p = S.profil;
   if (!p) return page('Profil', `<p class="hint">Profil wird geladen …</p>`);
   const t = (p.themen || []).map(x => `<div class="topic" style="--c:${colorOf(x.name)}"><div class="row"><span>${esc(x.name)}</span>
-    <span class="dots">${'●'.repeat(x.gewicht || 1)}${'○'.repeat(Math.max(0, 3 - (x.gewicht || 1)))}</span></div>
+    <span class="dots">${'●'.repeat(gw(x))}${'○'.repeat(3 - gw(x))}</span></div>
     ${x.notiz ? `<p>${esc(x.notiz)}</p>` : ''}</div>`).join('');
-  const li = a => a && a.length ? `<ul>${a.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '<p class="hint">Nichts.</p>';
+  const li = a => a && a.length ? `<ul>${a.map(x => `<li>${esc(str(x))}</li>`).join('')}</ul>` : '<p class="hint">Nichts.</p>';
   return page('Profil & Themen', `
     <p class="hint">So steuert sich dein Feed. Stand: ${esc(p.stand || '–')}. Ändern über „Sag Claude“.</p>
     <h3>Themen</h3>${t}
@@ -467,8 +477,9 @@ async function act(a) {
   else if (a === 'play') playVideo();
   else if (a === 'unsave') {
     S.saved = S.saved.filter(x => x.card.id !== readerCard.id);
-    const st = reactState(readerCard.id); st.save = false; S.react[readerCard.id] = st;
-    save('saved', 'react'); view = 'gemerkt'; render();
+    const st = { ...reactState(readerCard.id), save: false }; S.react[readerCard.id] = st;
+    S.pend.reactions[readerCard.id] = { title: readerCard.titel || readerCard.frage, topic: readerCard.thema, r: st.r || 'none', save: false };
+    save('saved', 'react', 'pend'); view = 'gemerkt'; render();
   }
   else if (a === 'reload') { toast('Lade …'); view = 'feed'; await loadRemote(); render(); toast(loadError || 'Aktuell'); }
   else if (a === 'send') {
